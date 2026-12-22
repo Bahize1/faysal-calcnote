@@ -1,0 +1,4 @@
+Signature des APK publiées de Faysal Interconnex (empreinte SHA-256 du certificat, publique).
+Le flux « Publier l'APK » refuse toute APK signée autrement : Android n'accepte une mise à jour que si la signature est la même.
+Certificat : CN=Bah Amadou Faical, O=Faysal CalcNote, C=BJ (valable jusqu'en 2054)
+4faca85b0eb1c2fe48e8d360dfcf37d563b6c89633391be1980ad98d0a8b925d
