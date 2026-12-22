@@ -1,0 +1,138 @@
+name: Publier l'APK
+# Fabrique l'APK SIGNÉE à partir du zip Android le plus récent, la contrôle, puis la publie. L'adresse
+#   https://github.com/Bahize1/faysal-calcnote/releases/latest/download/Faysal-Interconnex.apk
+# donne toujours la dernière (bouton « Télécharger » du site, avis « Nouvelle version » de l'appli installée).
+# Se lance tout seul quand un zip « Faysal-Interconnex-android-v….zip » arrive dans le dépôt, ou à la main (Actions > Publier l'APK).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Faysal-Interconnex-android-v*.zip']
+permissions:
+  contents: write
+concurrency:
+  group: publier-apk
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Zip Android le plus récent
+        id: zip
+        shell: bash
+        run: |
+          f="$(ls Faysal-Interconnex-android-v*.zip 2>/dev/null | sort -V | tail -1 || true)"
+          [ -n "$f" ] || { echo "::error::aucun zip Faysal-Interconnex-android-v….zip dans le dépôt"; exit 1; }
+          v="${f#Faysal-Interconnex-android-v}"; v="${v%.zip}"
+          rm -rf projet; mkdir projet; unzip -q "$f" -d projet
+          grep -q "var VERSION='v$v'" projet/www/index.html || { echo "::error::la page du zip $f n'est pas en version $v"; exit 1; }
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          echo "Zip utilisé : $f (version $v)"
+      - name: Clé de signature
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          { [ -n "$KEYSTORE_B64" ] && [ -n "$KS_PASS" ]; } || { echo "::error::secret KEYSTORE_B64 ou KEYSTORE_PASSWORD absent (Settings > Secrets and variables > Actions)"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass:env KS_PASS -alias faysal > /dev/null || { echo "::error::la clé de signature ne s'ouvre pas avec ce mot de passe"; exit 1; }
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Préparer le projet Android
+        shell: bash
+        working-directory: projet
+        run: |
+          npm install --no-audit --no-fund
+          npm run fonts
+          npx cap add android
+          npx capacitor-assets generate --android
+          npx cap sync android 2>&1 | tee "$RUNNER_TEMP/sync.txt" || true
+          grep -q "versionName \"${{ steps.zip.outputs.v }}\"" android/app/build.gradle && [ -f android/app/google-services.json ] || { echo "::error::scripts/native.js s'est arrêté : $(grep -E 'ARRÊT|rror' "$RUNNER_TEMP/sync.txt" | head -5 | tr '\n' ' ')"; exit 1; }
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("KS_FILE"))
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias "faysal"
+                      keyPassword System.getenv("KS_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+              lint {
+                  abortOnError false
+              }
+          }
+          GRADLE
+      - name: Compiler
+        shell: bash
+        working-directory: projet/android
+        env:
+          KS_FILE: ${{ runner.temp }}/release.jks
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          if ! ./gradlew assembleRelease bundleRelease --no-daemon 2>&1 | tee "$RUNNER_TEMP/gradle.txt"; then
+            m="$(grep -E -A5 'What went wrong|error:|e: file' "$RUNNER_TEMP/gradle.txt" | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A",$0}')"
+            echo "::error title=Compilation::$m"
+            exit 1
+          fi
+      - name: Contrôler l'APK
+        shell: bash
+        env:
+          V: ${{ steps.zip.outputs.v }}
+        run: |
+          ko() { echo "::error title=Contrôle::$1"; exit 1; }
+          A="$(ls projet/android/app/build/outputs/apk/release/*.apk 2>/dev/null | head -1 || true)"
+          [ -n "$A" ] || ko "aucune APK fabriquée"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BT/apksigner" verify --print-certs "$A" > sig.txt || ko "signature refusée"
+          E="$(grep -m1 -i 'certificate SHA-256 digest' sig.txt | awk '{print $NF}' || true)"
+          [ ${#E} -eq 64 ] || ko "empreinte de la signature illisible"
+          "$BT/aapt2" dump badging "$A" > fiche.txt || ko "fiche illisible"
+          grep -q "^package: name='com.faysal.interconnex' " fiche.txt || ko "ce n'est pas com.faysal.interconnex"
+          grep -q "versionName='$V'" fiche.txt || ko "la version n'est pas $V"
+          ! grep -q "application-debuggable" fiche.txt || ko "APK de test (debuggable) : ne pas publier"
+          # toujours la même signature, sinon Android refuse la mise à jour
+          if [ -f signature-apk.txt ] && ! grep -qi "$E" signature-apk.txt; then ko "la signature a changé ($E)"; fi
+          cp "$A" Faysal-Interconnex.apk
+          echo "::notice title=APK $V::signature $E | $(stat -c %s Faysal-Interconnex.apk) octets | sha256 $(sha256sum Faysal-Interconnex.apk | cut -d' ' -f1)"
+      - name: Garder le fichier pour Google Play
+        uses: actions/upload-artifact@v6
+        with:
+          name: Faysal-Interconnex-Google-Play
+          path: projet/android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: warn
+      - name: Publier
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.zip.outputs.v }}
+        run: |
+          cat > notes.md <<EOF
+          Application Android Faysal Interconnex, version $V.
+
+          Installation : touchez « Faysal-Interconnex.apk » ci-dessous, ouvrez le fichier reçu et acceptez l'installation.
+          Une version plus ancienne que la 5.0.5.1 est déjà sur le téléphone et Android refuse ? Connectez-vous à votre compte dans l'ancienne pour garder vos données, désinstallez-la, puis recommencez (une seule fois).
+
+          Android app Faysal Interconnex, version $V. Tap “Faysal-Interconnex.apk” below, open the file and allow the installation.
+          EOF
+          if gh release view "v$V" > /dev/null 2>&1; then
+            gh release upload "v$V" Faysal-Interconnex.apk --clobber
+            gh release edit "v$V" --latest
+          else
+            gh release create "v$V" Faysal-Interconnex.apk --title "Faysal Interconnex $V" --notes-file notes.md --latest
+          fi
